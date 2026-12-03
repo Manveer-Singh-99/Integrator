@@ -1471,26 +1471,12 @@ pub fn run_cli_if_requested(args: &[String]) -> Option<Result<()>> {
                         serde_json::from_slice(&payload_bytes)?;
                     let rt = tokio::runtime::Runtime::new()?;
                     let out = rt.block_on(async {
-                        let (cfg, _) = trust::get_trust_snapshot();
-                        let peer_ip = cfg
-                            .trusted_peers
-                            .iter()
-                            .find(|p| !p.last_ip.is_empty())
-                            .map(|p| p.last_ip.clone())
-                            .ok_or_else(|| "No paired Mac peer found in KeystoreV2".to_string())?;
-                        let resp = DisplayController::send_remote_rpc(
-                            &peer_ip,
-                            &DisplayRpcRequest::PasskeyMakeCredential(make_req),
-                        )
-                        .await
-                        .map_err(|e| e.to_string())?;
-                        if !resp.success {
-                            return Err(resp.message);
-                        }
-                        let cred = resp
-                            .passkey_credential
-                            .ok_or_else(|| "Mac peer returned success without passkey credential".to_string())?;
-                        Ok::<_, String>(cred)
+                        let resp = send_passkey_rpc_to_trusted_mac(&DisplayRpcRequest::PasskeyMakeCredential(
+                            make_req,
+                        ))
+                        .await?;
+                        resp.passkey_credential
+                            .ok_or_else(|| "Mac peer returned success without passkey credential".to_string())
                     });
                     match out {
                         Ok(cred) => {
@@ -1513,26 +1499,12 @@ pub fn run_cli_if_requested(args: &[String]) -> Option<Result<()>> {
                         serde_json::from_slice(&payload_bytes)?;
                     let rt = tokio::runtime::Runtime::new()?;
                     let out = rt.block_on(async {
-                        let (cfg, _) = trust::get_trust_snapshot();
-                        let peer_ip = cfg
-                            .trusted_peers
-                            .iter()
-                            .find(|p| !p.last_ip.is_empty())
-                            .map(|p| p.last_ip.clone())
-                            .ok_or_else(|| "No paired Mac peer found in KeystoreV2".to_string())?;
-                        let resp = DisplayController::send_remote_rpc(
-                            &peer_ip,
-                            &DisplayRpcRequest::PasskeyGetAssertion(assert_req),
-                        )
-                        .await
-                        .map_err(|e| e.to_string())?;
-                        if !resp.success {
-                            return Err(resp.message);
-                        }
-                        let assertion = resp
-                            .passkey_assertion
-                            .ok_or_else(|| "Mac peer returned success without assertion".to_string())?;
-                        Ok::<_, String>(assertion)
+                        let resp = send_passkey_rpc_to_trusted_mac(&DisplayRpcRequest::PasskeyGetAssertion(
+                            assert_req,
+                        ))
+                        .await?;
+                        resp.passkey_assertion
+                            .ok_or_else(|| "Mac peer returned success without assertion".to_string())
                     });
                     match out {
                         Ok(assertion) => {
@@ -1551,6 +1523,82 @@ pub fn run_cli_if_requested(args: &[String]) -> Option<Result<()>> {
         })()),
         _ => None,
     }
+}
+
+/// Dispatches a passkey RPC request from the short-lived companion CLI (`integrator_cli.exe`)
+/// to a paired trusted Mac peer, preferring reachable IPs (direct cable or LAN) before falling
+/// back across stored KeystoreV2 `last_ip` and `.local` hostname addresses.
+async fn send_passkey_rpc_to_trusted_mac(
+    rpc: &DisplayRpcRequest,
+) -> std::result::Result<crate::display::protocol::DisplayRpcResponse, String> {
+    let (cfg, _) = trust::get_trust_snapshot();
+    if cfg.trusted_peers.is_empty() {
+        return Err("No paired Mac peer found in KeystoreV2".to_string());
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    for peer in &cfg.trusted_peers {
+        let ip = peer.last_ip.trim();
+        if !ip.is_empty() && !candidates.iter().any(|c| c == ip) {
+            candidates.push(ip.to_string());
+        }
+    }
+
+    let reachable = candidates.iter().find(|ip| {
+        ip.parse::<std::net::IpAddr>()
+            .ok()
+            .is_some_and(|addr| {
+                let sock = std::net::SocketAddr::new(addr, config::CONTROL_PORT);
+                std::net::TcpStream::connect_timeout(&sock, Duration::from_millis(350)).is_ok()
+            })
+    });
+
+    if let Some(best_ip) = reachable.cloned() {
+        let resp = DisplayController::send_remote_rpc(&best_ip, rpc)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.success {
+            return Err(resp.message);
+        }
+        return Ok(resp);
+    }
+
+    // Fallback: resolve `.local` mDNS hostnames of trusted peers if stored `last_ip` changed.
+    for peer in &cfg.trusted_peers {
+        let host = peer.hostname.trim().trim_end_matches('.');
+        if host.is_empty() {
+            continue;
+        }
+        let fqdn = if host.ends_with(".local") {
+            format!("{}:{}", host, config::CONTROL_PORT)
+        } else {
+            format!("{}.local:{}", host, config::CONTROL_PORT)
+        };
+        if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&fqdn.as_str()) {
+            for sock in addrs {
+                if let std::net::IpAddr::V4(v4) = sock.ip() {
+                    let s = v4.to_string();
+                    if !candidates.iter().any(|c| c == &s)
+                        && std::net::TcpStream::connect_timeout(&sock, Duration::from_millis(350)).is_ok()
+                    {
+                        candidates.insert(0, s);
+                    }
+                }
+            }
+        }
+    }
+
+    let peer_ip = candidates
+        .into_iter()
+        .next()
+        .ok_or_else(|| "No paired Mac peer IP found in KeystoreV2".to_string())?;
+    let resp = DisplayController::send_remote_rpc(&peer_ip, rpc)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.success {
+        return Err(resp.message);
+    }
+    Ok(resp)
 }
 
 /// Maximum size allowed for `.integrator.log` before rotation (5 MiB).

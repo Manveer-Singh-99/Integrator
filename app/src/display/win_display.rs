@@ -656,8 +656,8 @@ impl WinDisplayManager {
             {
                 return true;
             }
-            let managed = select_managed_vdd_devices(&discover_vdd_pnp_devices());
-            if managed.iter().any(|d| d.status.eq_ignore_ascii_case("OK")) {
+            let managed = Self::is_managed_vdd_started_fast();
+            if managed {
                 return true;
             }
         }
