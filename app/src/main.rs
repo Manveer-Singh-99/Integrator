@@ -58,7 +58,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use integrator_core::{core, ffi};
+use integrator_core::core;
+#[cfg(target_os = "macos")]
+use integrator_core::ffi;
 
 /// Polling interval used by the POSIX signal watcher thread to check `SHUTDOWN_REQUESTED`.
 #[cfg(unix)]

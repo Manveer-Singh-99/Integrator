@@ -666,6 +666,7 @@ impl WinDisplayManager {
 
     /// Fast, zero-subprocess Win32 `cfgmgr32.dll` check returning whether any managed virtual
     /// display PnP adapter (`ROOT\DISPLAY\...`) is currently started (`DN_STARTED`).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn is_managed_vdd_started_fast() -> bool {
         #[cfg(target_os = "windows")]
         {

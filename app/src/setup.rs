@@ -50,7 +50,7 @@
 //! ## 3. Threading & Concurrency Model
 //! - **Subprocess Probe Cache (`SETUP_CACHE`)**: Expensive OS subprocess and filesystem probes
 //!   (`netsh`, `sc.exe`, `Get-NetConnectionProfile`, `sharing -l`, `pgrep`, `schtasks`) are cached
-//!   in a thread-safe `Mutex<Option<(Instant, CachedSubprocessProbes)>>` with a 10-second TTL
+//!   in a thread-safe `Mutex<Option<(Instant, CachedSubprocessProbes)>>` with a 5-minute TTL
 //!   ([`SETUP_PROBE_CACHE_TTL`]).
 //! - **Immediate Native FFI Probes**: Fast in-process macOS TCC checks (`AXIsProcessTrusted`,
 //!   `CGPreflightListenEventAccess`, `CGPreflightScreenCaptureAccess`, `AVCaptureDevice.authorizationStatus`)
@@ -85,8 +85,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{config, system_info};
 
-/// Time-to-live (10 seconds) for cached OS subprocess probes (`netsh`, `sc.exe`, `sharing -l`, etc.).
-pub const SETUP_PROBE_CACHE_TTL: Duration = Duration::from_secs(10);
+/// Time-to-live (5 minutes) for cached OS subprocess probes (`netsh`, `sc.exe`, `sharing -l`, etc.).
+///
+/// Mutating setup actions and opening/refreshing the Setup dialog call [`invalidate_setup_cache`]
+/// so status updates remain immediate while avoiding background polling storms.
+pub const SETUP_PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Local TCP connect timeout (120 milliseconds) when probing whether Sunshine's local port is listening.
 const LOCAL_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(120);

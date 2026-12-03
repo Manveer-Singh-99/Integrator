@@ -44,10 +44,12 @@
 //!
 //! ## 3. Threading & Concurrency Model
 //! - **Thread-Safe In-Memory Caches**: Hardware queries that incur process spawning overhead (e.g. `networksetup`,
-//!   `system_profiler`, PowerShell) are cached with monotonic Time-To-Live expiration:
-//!   - `GPU_CACHE`: 30-second TTL.
+//!   `system_profiler`, `net share`, `nvidia-smi`, PowerShell) are cached with monotonic Time-To-Live expiration:
+//!   - `HARDWARE_IDENTITY_CACHE`: Process-lifetime `OnceLock` cache for immutable model/CPU identity.
+//!   - `GPU_CACHE`: 5-minute TTL.
+//!   - `SMB_SHARES_CACHE`: 5-minute TTL (invalidated immediately when share/folder preferences change).
 //!   - `PORT_CACHE` (macOS): 15-second TTL.
-//!   - `META_CACHE` (Windows): 20-second TTL.
+//!   - `META_CACHE` (Windows): 5-minute TTL (invalidated immediately when active IPv4 adapter rows change).
 //! - **Locking**: `APP_CONFIG_LOCK` ensures serialized access to `app_config.json`.
 //! - **Offloading**: Upstream callers dispatch methods in this file via `tokio::task::spawn_blocking` to prevent
 //!   blocking the Tokio asynchronous worker pool.
@@ -84,7 +86,10 @@ const ENV_SUNSHINE_API_PASS: &str = "INTEGRATOR_SUNSHINE_PASS";
 const MAX_SUNSHINE_ADAPTER_NAME_LEN: usize = 256;
 
 /// Time-to-live for cached GPU adapter enumeration results.
-const GPU_CACHE_TTL: Duration = Duration::from_secs(30);
+const GPU_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Time-to-live for cached local SMB share enumeration results.
+const SMB_SHARES_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Upper threshold in Mbps above which USB-C NCM reported link speeds are rejected as synthetic.
 const SYNTHETIC_USB_NCM_MAX_VALID_MBPS: u32 = 40_000;
@@ -228,9 +233,9 @@ const FALLBACK_MODEL_WINDOWS: &str = "Windows PC";
 #[cfg(target_os = "windows")]
 const MAX_IP_ADDR_TABLE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Time-to-live for cached Windows `Get-NetAdapter` PowerShell metadata.
+/// Time-to-live for cached Windows `Get-NetAdapter` PowerShell metadata when adapter signatures match.
 #[cfg(target_os = "windows")]
-const WIN_ADAPTER_META_CACHE_TTL: Duration = Duration::from_secs(20);
+const WIN_ADAPTER_META_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Environment variables searched for Sunshine/Apollo configuration files on Windows.
 #[cfg(target_os = "windows")]
@@ -963,7 +968,11 @@ pub fn save_path_preferences(prefs: &AppPathPreferences) -> std::io::Result<()> 
     }
     let path = dir.join(config::APP_CONFIG_FILENAME);
     let json = serde_json::to_string_pretty(prefs).unwrap_or_else(|_| "{}".into());
-    atomic_write_private(&path, json.as_bytes())
+    let res = atomic_write_private(&path, json.as_bytes());
+    if res.is_ok() {
+        invalidate_local_smb_shares_cache();
+    }
+    res
 }
 
 /// Resolves the user's Desktop directory dynamically, falling back to Downloads or Home.
@@ -1135,8 +1144,16 @@ pub fn get_hostname() -> String {
     }
 }
 
-/// Resolves hardware product model name and CPU processor brand.
+/// Resolves hardware product model name and CPU processor brand, cached for the process lifetime.
 pub fn get_hardware_model_and_cpu() -> (String, String) {
+    static HARDWARE_IDENTITY_CACHE: OnceLock<(String, String)> = OnceLock::new();
+    HARDWARE_IDENTITY_CACHE
+        .get_or_init(get_hardware_model_and_cpu_uncached)
+        .clone()
+}
+
+/// Executes un-cached OS queries for hardware product model name and CPU processor brand.
+fn get_hardware_model_and_cpu_uncached() -> (String, String) {
     #[cfg(target_os = "macos")]
     {
         let model = Command::new(config::MACOS_SYSCTL_BIN)
@@ -1653,8 +1670,18 @@ fn enumerate_gpus_uncached() -> Vec<GpuDeviceInfo> {
 
     #[cfg(target_os = "windows")]
     {
-        // First collect any NVIDIA GPUs via nvidia-smi for exact model + VRAM
-        if let Some(nvidia_smi_path) = find_nvidia_smi_path() {
+        // First collect any NVIDIA GPUs via in-process nvml.dll (falling back to nvidia-smi only if needed)
+        if let Some(nvml_devs) = crate::telemetry::enumerate_nvml_gpus_windows() {
+            for (idx, name, vram) in nvml_devs {
+                out.push(GpuDeviceInfo {
+                    index: idx,
+                    name,
+                    vendor: "NVIDIA".into(),
+                    is_discrete: true,
+                    vram_mb: vram,
+                });
+            }
+        } else if let Some(nvidia_smi_path) = find_nvidia_smi_path() {
             if let Ok(cmd) = win_cmd(&nvidia_smi_path)
                 .args(["--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"])
                 .output()
@@ -2263,12 +2290,33 @@ pub(crate) fn prioritize_published_smb_shares(
     published
 }
 
+/// Cached local SMB share list keyed by configured share/folder preferences with [`SMB_SHARES_CACHE_TTL`].
+#[derive(Debug, Clone)]
+struct CachedSmbShares {
+    captured_at: Instant,
+    preferred_share: Option<String>,
+    local_shared_folder: Option<String>,
+    shares: Vec<String>,
+}
+
+static SMB_SHARES_CACHE: OnceLock<Mutex<Option<CachedSmbShares>>> = OnceLock::new();
+
+fn smb_shares_cache_lock() -> &'static Mutex<Option<CachedSmbShares>> {
+    SMB_SHARES_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Immediately invalidates the cached local SMB share list so the next query re-enumerates OS shares.
+pub fn invalidate_local_smb_shares_cache() {
+    if let Ok(mut guard) = smb_shares_cache_lock().lock() {
+        *guard = None;
+    }
+}
+
 /// Discovers published local SMB shares dynamically using native tools (`sharing -l` on macOS, `net share` on Windows).
 ///
 /// Always queries real OS-published shares first and only promotes `prefs.smb_share_name` (or the
 /// share mapped to `prefs.local_shared_folder`) when it genuinely exists on the local SMB server.
 pub fn list_local_smb_shares() -> Vec<String> {
-    let mut shares = Vec::new();
     let prefs = load_path_preferences();
     let preferred_share = prefs
         .smb_share_name
@@ -2276,6 +2324,20 @@ pub fn list_local_smb_shares() -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let local_shared_folder = prefs.local_shared_folder.clone();
+
+    if let Ok(guard) = smb_shares_cache_lock().lock() {
+        if let Some(ref cached) = *guard {
+            if cached.preferred_share == preferred_share
+                && cached.local_shared_folder == local_shared_folder
+                && cached.captured_at.elapsed() < SMB_SHARES_CACHE_TTL
+            {
+                return cached.shares.clone();
+            }
+        }
+    }
+
+    let mut shares = Vec::new();
 
     #[cfg(target_os = "macos")]
     {
@@ -2403,6 +2465,15 @@ pub fn list_local_smb_shares() -> Vec<String> {
         if shares.is_empty() {
             shares.push(DEFAULT_PUBLIC_SHARE_NAME.to_string());
         }
+    }
+
+    if let Ok(mut guard) = smb_shares_cache_lock().lock() {
+        *guard = Some(CachedSmbShares {
+            captured_at: Instant::now(),
+            preferred_share,
+            local_shared_folder,
+            shares: shares.clone(),
+        });
     }
 
     shares
@@ -3328,9 +3399,7 @@ fn list_windows_ipv4_interfaces() -> Vec<LocalInterfaceInfo> {
 
     let num_entries = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     let row_size = std::mem::size_of::<MibIpAddrRow>();
-    let adapter_meta = cached_windows_adapter_meta();
-
-    let mut out = Vec::new();
+    let mut active_rows = Vec::with_capacity(num_entries);
     for i in 0..num_entries {
         let offset = 4 + i * row_size;
         if offset + row_size > buf.len() {
@@ -3345,6 +3414,17 @@ fn list_windows_ipv4_interfaces() -> Vec<LocalInterfaceInfo> {
         if ip.is_loopback() || ip.is_unspecified() {
             continue;
         }
+        active_rows.push((ip, row));
+    }
+
+    let iface_sig: Vec<(u32, u32, u32)> = active_rows
+        .iter()
+        .map(|(_, row)| (row.dw_index, row.dw_addr, row.dw_mask))
+        .collect();
+    let adapter_meta = cached_windows_adapter_meta(&iface_sig);
+
+    let mut out = Vec::with_capacity(active_rows.len());
+    for (ip, row) in active_rows {
         let mask = Ipv4Addr::from(row.dw_mask.to_ne_bytes());
         let eff_mask = if is_valid_contiguous_netmask(mask) {
             mask
@@ -3459,22 +3539,22 @@ fn classify_windows_adapter(name: &str, desc: &str, medium: &str) -> (bool, Link
     (is_vpn, transport, is_hotspot)
 }
 
-/// Caches Windows PowerShell `Get-NetAdapter` results with a [`WIN_ADAPTER_META_CACHE_TTL`] lifetime.
+/// Caches Windows PowerShell `Get-NetAdapter` results with a [`WIN_ADAPTER_META_CACHE_TTL`] lifetime,
+/// immediately invalidating when the active `GetIpAddrTable` `(ifIndex, addr, mask)` signature changes.
 #[cfg(target_os = "windows")]
 fn cached_windows_adapter_meta(
+    iface_sig: &[(u32, u32, u32)],
 ) -> std::collections::HashMap<u32, (bool, String, String, LinkTransport, Option<u32>)> {
-    static META_CACHE: OnceLock<
-        Mutex<
-            Option<(
-                Instant,
-                std::collections::HashMap<u32, (bool, String, String, LinkTransport, Option<u32>)>,
-            )>,
-        >,
-    > = OnceLock::new();
+    type AdapterMetaMap = std::collections::HashMap<u32, (bool, String, String, LinkTransport, Option<u32>)>;
+    static META_CACHE: OnceLock<Mutex<Option<(Instant, Vec<(u32, u32, u32)>, AdapterMetaMap)>>> =
+        OnceLock::new();
     let cache = META_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
-        if let Some((captured_at, ref cached)) = *guard {
-            if !cached.is_empty() && captured_at.elapsed() < WIN_ADAPTER_META_CACHE_TTL {
+        if let Some((captured_at, ref cached_sig, ref cached)) = *guard {
+            if !cached.is_empty()
+                && cached_sig.as_slice() == iface_sig
+                && captured_at.elapsed() < WIN_ADAPTER_META_CACHE_TTL
+            {
                 return cached.clone();
             }
         }
@@ -3518,7 +3598,7 @@ fn cached_windows_adapter_meta(
     }
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), map.clone()));
+        *guard = Some((Instant::now(), iface_sig.to_vec(), map.clone()));
     }
     map
 }

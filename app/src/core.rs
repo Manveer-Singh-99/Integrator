@@ -69,7 +69,7 @@ use std::os::raw::c_char;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,14 @@ const UI_CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Sleep interval while polling in-flight native UI callbacks during deregistration.
 const UI_CALLBACK_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Time-to-live for slow-changing local host profile, autostart, and GPU preference fields
+/// inside `IntegratorCore::build_bridge_status`.
+const BRIDGE_HOST_POLL_CACHE_TTL: Duration = Duration::from_secs(120);
+
+/// Time-to-live for cached storage mount status checks inside `IntegratorCore::build_bridge_status`
+/// when the selected peer and storage flag remain unchanged.
+const BRIDGE_STORAGE_POLL_CACHE_TTL: Duration = Duration::from_secs(120);
 
 /// TCP connect timeout when probing loopback to detect an existing Integrator instance.
 const SINGLE_INSTANCE_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -713,6 +721,104 @@ pub struct BridgeStatus {
     pub recent_logs: Vec<LogEntry>,
 }
 
+/// Cached slow-changing `BridgeStatus` fields so steady-state 2-second UI polls avoid spawning OS CLI tools.
+#[derive(Debug, Default)]
+struct BridgeSlowPollCache {
+    generation: u64,
+    host_captured_at: Option<Instant>,
+    local_prof: Option<system_info::LocalHardwareProfile>,
+    autostart_enabled: bool,
+    gpu_prefs: (String, String),
+    storage_captured_at: Option<Instant>,
+    storage_key: Option<(Option<String>, Option<String>, bool)>,
+    storage_status: Option<StorageStatus>,
+    preferred_peer_share: Option<String>,
+    local_shared_folder: Option<String>,
+    auto_mount_storage: bool,
+}
+
+impl BridgeSlowPollCache {
+    /// Marks both host and storage cached snapshots stale and bumps generation to discard in-flight writes.
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.host_captured_at = None;
+        self.storage_captured_at = None;
+    }
+
+    /// Returns cached `(local_prof, autostart_enabled, gpu_prefs)` if still within `ttl`.
+    fn fresh_host_at(
+        &self,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<(system_info::LocalHardwareProfile, bool, (String, String))> {
+        let captured = self.host_captured_at?;
+        if now.saturating_duration_since(captured) < ttl {
+            self.local_prof
+                .as_ref()
+                .map(|p| (p.clone(), self.autostart_enabled, self.gpu_prefs.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// Stores a freshly computed host snapshot at timestamp `now`.
+    fn store_host_at(
+        &mut self,
+        now: Instant,
+        local_prof: system_info::LocalHardwareProfile,
+        autostart_enabled: bool,
+        gpu_prefs: (String, String),
+    ) {
+        self.host_captured_at = Some(now);
+        self.local_prof = Some(local_prof);
+        self.autostart_enabled = autostart_enabled;
+        self.gpu_prefs = gpu_prefs;
+    }
+
+    /// Returns cached `(storage_status, preferred_peer_share, local_shared_folder, auto_mount_storage)`
+    /// when within `ttl` and the `(best_ip, best_share, storage_enabled)` key matches.
+    fn fresh_storage_at(
+        &self,
+        now: Instant,
+        ttl: Duration,
+        key: &(Option<String>, Option<String>, bool),
+    ) -> Option<(StorageStatus, Option<String>, Option<String>, bool)> {
+        let captured = self.storage_captured_at?;
+        if self.storage_key.as_ref() == Some(key)
+            && now.saturating_duration_since(captured) < ttl
+        {
+            self.storage_status.as_ref().map(|st| {
+                (
+                    st.clone(),
+                    self.preferred_peer_share.clone(),
+                    self.local_shared_folder.clone(),
+                    self.auto_mount_storage,
+                )
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Stores a freshly computed storage snapshot for `key` at timestamp `now`.
+    fn store_storage_at(
+        &mut self,
+        now: Instant,
+        key: (Option<String>, Option<String>, bool),
+        storage_status: StorageStatus,
+        preferred_peer_share: Option<String>,
+        local_shared_folder: Option<String>,
+        auto_mount_storage: bool,
+    ) {
+        self.storage_captured_at = Some(now);
+        self.storage_key = Some(key);
+        self.storage_status = Some(storage_status);
+        self.preferred_peer_share = preferred_peer_share;
+        self.local_shared_folder = local_shared_folder;
+        self.auto_mount_storage = auto_mount_storage;
+    }
+}
+
 /// Central application orchestrator managing lifecycle, state machines, and native UI dispatch.
 pub struct IntegratorCore {
     /// Dedicated multi-threaded Tokio runtime driving all asynchronous tasks.
@@ -729,6 +835,8 @@ pub struct IntegratorCore {
     pub kvm: Arc<KvmService>,
     /// Virtual webcam capture and frame forwarding service.
     pub camera: Arc<CameraService>,
+    /// TTL cache for slow-changing `build_bridge_status` host & storage probes.
+    slow_poll_cache: Mutex<BridgeSlowPollCache>,
 }
 
 /// Helper visitor extracting message strings and key-value fields from `tracing::Event`.
@@ -2199,6 +2307,7 @@ impl IntegratorCore {
             features: feature_manager,
             kvm,
             camera,
+            slow_poll_cache: Mutex::new(BridgeSlowPollCache::default()),
         });
         let _ = GLOBAL_CORE.set(Arc::clone(&core));
 
@@ -2282,14 +2391,18 @@ impl IntegratorCore {
         found
     }
 
+    /// Invalidates cached host and storage poll snapshots so the next status poll queries live state.
+    pub fn invalidate_slow_poll_cache(&self) {
+        if let Ok(mut guard) = self.slow_poll_cache.lock() {
+            guard.invalidate();
+        }
+    }
+
     /// Assembles a complete, unified `BridgeStatus` diagnostic structure.
     ///
     /// Aggregates hardware profiles, active peer candidates, link latency, audio/camera routing,
     /// display streaming states, TrueTone ambient sensor readings, and trust snapshot.
     pub async fn build_bridge_status(&self) -> BridgeStatus {
-        let local_prof = tokio::task::spawn_blocking(system_info::collect_local_profile)
-            .await
-            .unwrap_or_default();
         let local_interfaces = tokio::task::spawn_blocking(system_info::list_local_ipv4_interfaces)
             .await
             .unwrap_or_default();
@@ -2308,40 +2421,63 @@ impl IntegratorCore {
         let truetone_enabled = feature_flags.truetone;
         let camera_enabled = feature_flags.camera;
         let has_peer_discovered = best.is_some() || !all_peers.is_empty();
-        let (
-            storage_status,
-            preferred_peer_share,
-            local_shared_folder,
-            auto_mount_storage,
-            autostart_enabled,
-            (enc_gpu, dec_gpu),
-            als,
-            (trust_cfg, pending_peers),
-            setup_status,
-        ) = tokio::task::spawn_blocking({
+        let storage_key = (best_ip.clone(), best_share.clone(), feature_flags.storage);
+
+        let (seen_generation, cached_host, cached_storage) = match self.slow_poll_cache.lock() {
+            Ok(guard) => {
+                let now = Instant::now();
+                (
+                    guard.generation,
+                    guard.fresh_host_at(now, BRIDGE_HOST_POLL_CACHE_TTL),
+                    guard.fresh_storage_at(now, BRIDGE_STORAGE_POLL_CACHE_TTL, &storage_key),
+                )
+            }
+            Err(_) => (0, None, None),
+        };
+        let host_missed = cached_host.is_none();
+        let storage_missed = cached_storage.is_none();
+
+        let blocking_res = tokio::task::spawn_blocking({
             let bip = best_ip.clone();
             let bsh = best_share.clone();
             let storage_on = feature_flags.storage;
             move || {
-                let mut st =
-                    storage::StorageManager::status_with_share(bip.as_deref(), bsh.as_deref());
-                let auto_mount = storage::StorageManager::is_auto_mount_on_peer_detect();
-                if storage_on && auto_mount && !st.is_mounted {
-                    if let Some(ref peer_ip) = bip {
-                        if let Ok(mounted_st) =
-                            storage::StorageManager::mount_with_share(peer_ip, bsh.as_deref())
-                        {
-                            st = mounted_st;
+                let (local_prof, auto, gpus) = if let Some((prof, auto, gpus)) = cached_host {
+                    (prof, auto, gpus)
+                } else {
+                    let prof = system_info::collect_local_profile();
+                    let auto = autostart::AutostartManager::is_enabled();
+                    #[cfg(target_os = "windows")]
+                    let gpus = crate::display::win_display::WinDisplayManager::get_gpu_preferences();
+                    #[cfg(not(target_os = "windows"))]
+                    let gpus = ("auto".to_string(), "auto".to_string());
+                    (prof, auto, gpus)
+                };
+
+                let (st, pref, local_folder, auto_mount) =
+                    if let Some((st, pref, local_folder, auto_mount)) = cached_storage {
+                        (st, pref, local_folder, auto_mount)
+                    } else {
+                        let mut st = storage::StorageManager::status_with_share(
+                            bip.as_deref(),
+                            bsh.as_deref(),
+                        );
+                        let auto_mount = storage::StorageManager::is_auto_mount_on_peer_detect();
+                        if storage_on && auto_mount && !st.is_mounted {
+                            if let Some(ref peer_ip) = bip {
+                                if let Ok(mounted_st) = storage::StorageManager::mount_with_share(
+                                    peer_ip,
+                                    bsh.as_deref(),
+                                ) {
+                                    st = mounted_st;
+                                }
+                            }
                         }
-                    }
-                }
-                let pref = storage::StorageManager::get_preferred_peer_share();
-                let local_folder = storage::StorageManager::get_local_shared_folder();
-                let auto = autostart::AutostartManager::is_enabled();
-                #[cfg(target_os = "windows")]
-                let gpus = crate::display::win_display::WinDisplayManager::get_gpu_preferences();
-                #[cfg(not(target_os = "windows"))]
-                let gpus = ("auto".to_string(), "auto".to_string());
+                        let pref = storage::StorageManager::get_preferred_peer_share();
+                        let local_folder = storage::StorageManager::get_local_shared_folder();
+                        (st, pref, local_folder, auto_mount)
+                    };
+
                 let als = if truetone_enabled {
                     truetone::read_ambient_light()
                 } else {
@@ -2352,41 +2488,117 @@ impl IntegratorCore {
                     camera_enabled,
                     has_peer_discovered,
                 );
-                (st, pref, local_folder, auto_mount, auto, gpus, als, trust_snap, setup_snap)
+                (
+                    local_prof,
+                    st,
+                    pref,
+                    local_folder,
+                    auto_mount,
+                    auto,
+                    gpus,
+                    als,
+                    trust_snap,
+                    setup_snap,
+                )
             }
         })
-        .await
-        .unwrap_or_else(|_| {
-            let auto_mount = storage::StorageManager::is_auto_mount_on_peer_detect();
-            (
-                StorageStatus {
-                    is_mounted: false,
-                    mount_path: String::new(),
-                    remote_ip: String::new(),
-                    remote_share: String::new(),
-                    message: String::new(),
-                },
-                None,
-                None,
-                auto_mount,
-                false,
-                ("auto".to_string(), "auto".to_string()),
-                unsupported_ambient_light(),
+        .await;
+
+        let (
+            local_prof,
+            storage_status,
+            preferred_peer_share,
+            local_shared_folder,
+            auto_mount_storage,
+            autostart_enabled,
+            (enc_gpu, dec_gpu),
+            als,
+            (trust_cfg, pending_peers),
+            setup_status,
+        ) = match blocking_res {
+            Ok((
+                local_prof,
+                storage_status,
+                preferred_peer_share,
+                local_shared_folder,
+                auto_mount_storage,
+                autostart_enabled,
+                (enc_gpu, dec_gpu),
+                als,
+                (trust_cfg, pending_peers),
+                setup_status,
+            )) => {
+                if host_missed || storage_missed {
+                    if let Ok(mut guard) = self.slow_poll_cache.lock() {
+                        if guard.generation == seen_generation {
+                            let now = Instant::now();
+                            if host_missed {
+                                guard.store_host_at(
+                                    now,
+                                    local_prof.clone(),
+                                    autostart_enabled,
+                                    (enc_gpu.clone(), dec_gpu.clone()),
+                                );
+                            }
+                            if storage_missed {
+                                guard.store_storage_at(
+                                    now,
+                                    storage_key,
+                                    storage_status.clone(),
+                                    preferred_peer_share.clone(),
+                                    local_shared_folder.clone(),
+                                    auto_mount_storage,
+                                );
+                            }
+                        }
+                    }
+                }
                 (
-                    trust::TrustConfigFile {
-                        auto_trust_direct_cable: false,
-                        require_pairing_on_lan: true,
-                        pairing_pin: String::new(),
-                        pin_created_at_epoch: 0,
-                        trusted_peers: Vec::new(),
-                        blocked_device_ids: Vec::new(),
-                        blocked_ips: Vec::new(),
+                    local_prof,
+                    storage_status,
+                    preferred_peer_share,
+                    local_shared_folder,
+                    auto_mount_storage,
+                    autostart_enabled,
+                    (enc_gpu, dec_gpu),
+                    als,
+                    (trust_cfg, pending_peers),
+                    setup_status,
+                )
+            }
+            Err(_) => {
+                let auto_mount = storage::StorageManager::is_auto_mount_on_peer_detect();
+                (
+                    system_info::LocalHardwareProfile::default(),
+                    StorageStatus {
+                        is_mounted: false,
+                        mount_path: String::new(),
+                        remote_ip: String::new(),
+                        remote_share: String::new(),
+                        message: String::new(),
                     },
-                    Vec::new(),
-                ),
-                crate::setup::SetupHealthSnapshot::default(),
-            )
-        });
+                    None,
+                    None,
+                    auto_mount,
+                    false,
+                    ("auto".to_string(), "auto".to_string()),
+                    unsupported_ambient_light(),
+                    (
+                        trust::TrustConfigFile {
+                            auto_trust_direct_cable: false,
+                            require_pairing_on_lan: true,
+                            pairing_pin: String::new(),
+                            pin_created_at_epoch: 0,
+                            trusted_peers: Vec::new(),
+                            blocked_device_ids: Vec::new(),
+                            blocked_ips: Vec::new(),
+                        },
+                        Vec::new(),
+                    ),
+                    crate::setup::SetupHealthSnapshot::default(),
+                )
+            }
+        };
 
         let blocked_set: HashMap<String, bool> = trust_cfg
             .blocked_device_ids
@@ -2611,6 +2823,7 @@ impl IntegratorCore {
                         self.display_ctrl.toggle_pc_to_mac().await
                     }
                     .map_err(|e| e.to_string())?;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(msg))
                 }
                 "toggle_mac_to_pc" => {
@@ -2625,6 +2838,7 @@ impl IntegratorCore {
                         .toggle_mac_to_pc()
                         .await
                         .map_err(|e| e.to_string())?;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(msg))
                 }
                 "toggle_pc_to_mac" => {
@@ -2639,6 +2853,7 @@ impl IntegratorCore {
                         .toggle_pc_to_mac()
                         .await
                         .map_err(|e| e.to_string())?;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(msg))
                 }
                 "open_cache_folder" => {
@@ -2700,6 +2915,7 @@ impl IntegratorCore {
                             return Err(format!("Unknown shutdown subsystem step: {}", other));
                         }
                     }
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(format!("Stopped {}", step)))
                 }
                 "set_gpu_preferences" => {
@@ -2723,6 +2939,7 @@ impl IntegratorCore {
                         .await
                         .map_err(|e| e.to_string())?
                         .map_err(|e| e.to_string())?;
+                        self.invalidate_slow_poll_cache();
                         Ok(serde_json::json!("Updated GPU encode/decode preferences"))
                     }
                     #[cfg(not(target_os = "windows"))]
@@ -2927,6 +3144,7 @@ impl IntegratorCore {
                         )
                         .await;
                     });
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::to_value(status).map_err(|e| e.to_string())?)
                 }
                 "unmount_shared_storage" => {
@@ -2943,6 +3161,7 @@ impl IntegratorCore {
                             .await;
                         });
                     }
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::to_value(status).map_err(|e| e.to_string())?)
                 }
                 "get_storage_status" => {
@@ -2954,6 +3173,7 @@ impl IntegratorCore {
                     })
                     .await
                     .map_err(|e| e.to_string())?;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::to_value(st).map_err(|e| e.to_string())?)
                 }
                 "play_spatial_chime" => {
@@ -3033,6 +3253,7 @@ impl IntegratorCore {
                         }
                     }
                     let refreshed_flags = self.features.get_flags();
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::to_value(refreshed_flags).map_err(|e| e.to_string())?)
                 }
                 "toggle_camera" => {
@@ -3282,6 +3503,7 @@ impl IntegratorCore {
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(b))
                 }
                 "add_manual_peer_ip" => {
@@ -3294,6 +3516,7 @@ impl IntegratorCore {
                         .add_manual_peer_ip(&args.ip)
                         .await
                         .map_err(|e| e.to_string())?;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::to_value(self.discovery.get_manual_peer_ips().await)
                         .map_err(|e| e.to_string())?)
                 }
@@ -3304,6 +3527,7 @@ impl IntegratorCore {
                     }
                     let args: IpArgs = serde_json::from_value(params_val).map_err(|e| e.to_string())?;
                     self.discovery.remove_manual_peer_ip(&args.ip).await;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::to_value(self.discovery.get_manual_peer_ips().await)
                         .map_err(|e| e.to_string())?)
                 }
@@ -3319,6 +3543,7 @@ impl IntegratorCore {
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(res))
                 }
                 "set_preferred_peer_share" => {
@@ -3330,10 +3555,12 @@ impl IntegratorCore {
                     let res = tokio::task::spawn_blocking(move || {
                         storage::StorageManager::set_preferred_peer_share(args.share.as_deref())
                             .map_err(|e| e.to_string())?;
+                        system_info::invalidate_local_smb_shares_cache();
                         Ok::<_, String>(storage::StorageManager::get_preferred_peer_share())
                     })
                     .await
                     .map_err(|e| e.to_string())??;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
                 }
                 "set_local_shared_folder" => {
@@ -3345,10 +3572,12 @@ impl IntegratorCore {
                     let res = tokio::task::spawn_blocking(move || {
                         storage::StorageManager::set_local_shared_folder(args.folder.as_deref())
                             .map_err(|e| e.to_string())?;
+                        system_info::invalidate_local_smb_shares_cache();
                         Ok::<_, String>(storage::StorageManager::get_local_shared_folder())
                     })
                     .await
                     .map_err(|e| e.to_string())??;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
                 }
                 "get_local_shared_folder" => {
@@ -3479,6 +3708,7 @@ impl IntegratorCore {
                     })
                     .await
                     .map_err(|e| e.to_string())?;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::to_value(snap).map_err(|e| e.to_string())?)
                 }
                 "request_permission" => {
@@ -3493,6 +3723,7 @@ impl IntegratorCore {
                     })
                     .await
                     .map_err(|e| e.to_string())??;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(msg))
                 }
                 "request_all_missing_permissions" => {
@@ -3503,6 +3734,7 @@ impl IntegratorCore {
                     })
                     .await
                     .map_err(|e| e.to_string())??;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(msg))
                 }
                 "open_permission_settings" => {
@@ -3517,6 +3749,7 @@ impl IntegratorCore {
                     })
                     .await
                     .map_err(|e| e.to_string())??;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(msg))
                 }
                 "install_dependency" => {
@@ -3531,6 +3764,7 @@ impl IntegratorCore {
                     })
                     .await
                     .map_err(|e| e.to_string())??;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(msg))
                 }
                 "set_suppress_launch_setup_prompt" => {
@@ -3545,6 +3779,7 @@ impl IntegratorCore {
                     })
                     .await
                     .map_err(|e| e.to_string())??;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(saved))
                 }
                 "verify_touchid" => {
@@ -3706,6 +3941,7 @@ impl IntegratorCore {
                         .set_display_mode(args.width, args.height, args.fps, args.hdr)
                         .await
                         .map_err(|e| e.to_string())?;
+                    self.invalidate_slow_poll_cache();
                     Ok(serde_json::json!(msg))
                 }
                 "toggle_camera_privacy" | "toggle_camera_privacy_mute" => {
@@ -4185,5 +4421,55 @@ mod tests {
 
         let live_scopes = build_windows_firewall_remote_scopes();
         assert!(live_scopes.starts_with(&format!("LocalSubnet,{}", config::IPV4_LINK_LOCAL_CIDR)));
+    }
+
+    #[test]
+    fn bridge_slow_poll_cache_respects_ttl_key_changes_and_invalidation() {
+        let mut cache = BridgeSlowPollCache::default();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(120);
+        let key_a = (Some("192.168.1.70".into()), Some("Public".into()), true);
+        let key_b = (Some("192.168.1.71".into()), Some("Public".into()), true);
+
+        assert!(cache.fresh_host_at(t0, ttl).is_none());
+        assert!(cache.fresh_storage_at(t0, ttl, &key_a).is_none());
+
+        let prof = system_info::LocalHardwareProfile::default();
+        let st = StorageStatus {
+            is_mounted: true,
+            mount_path: "Z:\\".into(),
+            remote_ip: "192.168.1.70".into(),
+            remote_share: "Public".into(),
+            message: "Mounted".into(),
+        };
+
+        cache.store_host_at(t0, prof, true, ("nvidia".into(), "intel".into()));
+        cache.store_storage_at(t0, key_a.clone(), st, Some("Public".into()), None, true);
+
+        // Within TTL and matching key -> cache hit
+        let t1 = t0 + Duration::from_secs(60);
+        let (_, auto, gpus) = cache.fresh_host_at(t1, ttl).expect("host cache hit");
+        assert!(auto);
+        assert_eq!(gpus, ("nvidia".to_string(), "intel".to_string()));
+        let (cached_st, pref, _, auto_mount) =
+            cache.fresh_storage_at(t1, ttl, &key_a).expect("storage cache hit");
+        assert!(cached_st.is_mounted);
+        assert_eq!(pref.as_deref(), Some("Public"));
+        assert!(auto_mount);
+
+        // Changing peer/share/flag key -> immediate miss on storage
+        assert!(cache.fresh_storage_at(t1, ttl, &key_b).is_none());
+
+        // Advancing past TTL -> expiry miss on both
+        let t2 = t0 + Duration::from_secs(121);
+        assert!(cache.fresh_host_at(t2, ttl).is_none());
+        assert!(cache.fresh_storage_at(t2, ttl, &key_a).is_none());
+
+        // Explicit invalidation bumps generation and clears freshness immediately
+        cache.store_host_at(t1, system_info::LocalHardwareProfile::default(), false, ("auto".into(), "auto".into()));
+        let gen_before = cache.generation;
+        cache.invalidate();
+        assert_eq!(cache.generation, gen_before.wrapping_add(1));
+        assert!(cache.fresh_host_at(t1, ttl).is_none());
     }
 }

@@ -313,6 +313,7 @@ impl DisplayController {
     }
 
     /// Returns whether Integrator currently owns an active display-streaming session (host or client).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     async fn has_owned_display_session(&self) -> bool {
         *self.host_active.read().await
             || *self.client_active.read().await
