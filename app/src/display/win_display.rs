@@ -5,7 +5,9 @@
 //! It provides:
 //! 1. Dynamic discovery and PnP control of Windows Virtual Display Driver (VDD) adapters
 //!    (IddSampleDriver, Apollo, MTT VDD, Parsec, Amyuni, Spacedesk).
-//! 2. Display slot attachment and detachment via `VddCtl.exe join 1` and `VddCtl.exe leave 1`.
+//! 2. Complete virtual display slot attachment (`VddCtl.exe join`) and idle teardown
+//!    (`VddCtl.exe detach-all` + PnP `/disable-device`) so idle virtual monitors never
+//!    interfere with physical external monitor hotplugging.
 //! 3. Windows Service and Scheduled Task supervision for the Sunshine streaming host
 //!    (`SunshineService`, `SunshineSecondary`).
 //! 4. Non-destructive resolution and IP updating of existing Moonlight host pairing slots in
@@ -63,8 +65,9 @@
 //! ## 4. Security & Safety Invariants
 //! - **Driver Security**: `find_vdd_ctl` restricts binary discovery to authenticated system root and Program Files locations
 //!   (`%SystemDrive%\VirtualDisplayDriver`, `Program Files`, `ProgramW6432`), rejecting user-writable directories to prevent local privilege escalation.
-//! - **PowerShell Escaping**: Dynamic parameters passed to PowerShell commands are sanitized using
-//!   [`ps_single_quote`], doubling embedded single quotes.
+//! - **UAC-Safe Elevation**: Runs System32 device/service operations (`pnputil.exe`, `sc.exe`)
+//!   directly first, falling back to `ShellExecuteExW` (`runas`) when running under an unelevated
+//!   WinUI 3 desktop token (`asInvoker`).
 //! - **Non-Destructive Registry Updates**: Existing user preferences (`AutoHDREnable`, `SwapEffectUpgradeEnable`)
 //!   in `UserGpuPreferences` are preserved during GPU routing updates.
 //! - **Credential Hygiene**: Sunshine REST API credentials are piped to `curl.exe -K -` over `stdin`
@@ -75,10 +78,12 @@ use anyhow::{Context, Result};
 #[cfg(target_os = "windows")]
 use std::io::Write;
 #[cfg(target_os = "windows")]
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+#[cfg(target_os = "windows")]
+use std::time::{Duration, Instant};
 #[allow(unused_imports)]
 use tracing::{debug, info, warn};
 
@@ -344,40 +349,18 @@ impl WinDisplayManager {
         #[cfg(target_os = "windows")]
         {
             let prefs = system_info::load_path_preferences();
-            let ps_exe = system_info::system32_exe(config::POWERSHELL_SYSTEM32_REL_PATH);
             let schtasks = system_info::system32_exe("schtasks.exe");
 
-            // 1. Discover virtual display PnP devices dynamically and enable if not already OK
-            let vdd_devices = discover_vdd_pnp_devices();
+            // 1. Discover virtual display PnP devices dynamically and enable managed adapters if needed
+            let all_vdd_devices = discover_vdd_pnp_devices();
+            let vdd_devices = select_managed_vdd_devices(&all_vdd_devices);
             if vdd_devices.is_empty() {
                 info!("No standalone virtual display PnP adapter found (Apollo/native Sunshine mode)");
             } else {
                 for dev in &vdd_devices {
                     if !dev.status.eq_ignore_ascii_case("OK") {
-                        let ps = format!(
-                            "Enable-PnpDevice -InstanceId {} -Confirm:$false -ErrorAction Stop",
-                            ps_single_quote(&dev.instance_id)
-                        );
-                        let out = hidden_cmd(&ps_exe)
-                            .args([
-                                "-NoProfile",
-                                "-NonInteractive",
-                                "-ExecutionPolicy",
-                                "Bypass",
-                                "-Command",
-                                &ps,
-                            ])
-                            .output()
-                            .with_context(|| {
-                                format!("Failed to invoke Enable-PnpDevice for {}", dev.instance_id)
-                            })?;
-                        if !out.status.success() {
-                            anyhow::bail!(
-                                "Enable-PnpDevice for {} failed (Administrator privileges may be required): {}",
-                                dev.instance_id,
-                                String::from_utf8_lossy(&out.stderr).trim()
-                            );
-                        }
+                        set_pnp_device_enabled(&dev.instance_id, true)?;
+                        wait_for_pnp_device_status(&dev.instance_id, true, Duration::from_millis(2000));
                     }
                     info!(
                         "Virtual display adapter ready: {} ({})",
@@ -499,7 +482,8 @@ impl WinDisplayManager {
         }
     }
 
-    /// Gracefully detaches/disables discovered Virtual Display Driver slots and adapters.
+    /// Gracefully detaches all Virtual Display Driver slots, stops background watchers, and
+    /// disables managed standalone VDD PnP adapters so physical external displays are unaffected.
     pub fn disable_vdd_device() -> Result<()> {
         #[cfg(target_os = "windows")]
         {
@@ -508,14 +492,30 @@ impl WinDisplayManager {
                 system_info::app_data_dir().join(config::WIN_VDD_ACTIVE_MARKER),
             );
 
-            // Gracefully terminate any active streaming sessions and clear device persistence
-            let (primary_web_port, secondary_web_port) = resolve_windows_sunshine_web_ports(&prefs);
-            Self::call_sunshine_api(secondary_web_port, config::SUNSHINE_API_CLOSE_PATH);
-            Self::call_sunshine_api(
-                secondary_web_port,
-                config::SUNSHINE_API_RESET_PERSISTENCE_PATH,
+            // Stop VddDynamicWatcher first so it cannot re-attach or reapply stale display topologies.
+            let watcher_task = resolve_windows_identifier(
+                prefs.vdd_watcher_task_name.as_deref(),
+                config::VDD_DYNAMIC_WATCHER_TASK,
             );
-            if primary_web_port != secondary_web_port {
+            if scheduled_task_exists(&watcher_task) {
+                let schtasks = system_info::system32_exe("schtasks.exe");
+                let _ = hidden_cmd(&schtasks)
+                    .args(["/End", "/TN", &watcher_task])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+
+            // Terminate any active streaming sessions and clear Sunshine display persistence if listening.
+            let (primary_web_port, secondary_web_port) = resolve_windows_sunshine_web_ports(&prefs);
+            if is_local_port_listening(secondary_web_port) {
+                Self::call_sunshine_api(secondary_web_port, config::SUNSHINE_API_CLOSE_PATH);
+                Self::call_sunshine_api(
+                    secondary_web_port,
+                    config::SUNSHINE_API_RESET_PERSISTENCE_PATH,
+                );
+            }
+            if primary_web_port != secondary_web_port && is_local_port_listening(primary_web_port) {
                 Self::call_sunshine_api(primary_web_port, config::SUNSHINE_API_CLOSE_PATH);
                 Self::call_sunshine_api(
                     primary_web_port,
@@ -523,43 +523,93 @@ impl WinDisplayManager {
                 );
             }
 
+            let managed_devices = select_managed_vdd_devices(&discover_vdd_pnp_devices());
+            let any_pnp_active = managed_devices
+                .iter()
+                .any(|d| d.status.eq_ignore_ascii_case("OK"));
+
             let vdd_slot =
                 resolve_windows_identifier(prefs.vdd_slot.as_deref(), config::VDD_DEFAULT_SLOT);
             let mut first_err: Option<anyhow::Error> = None;
             if let Some(vdd_ctl) = find_vdd_ctl() {
-                match hidden_cmd(&vdd_ctl)
-                    .args(["leave", &vdd_slot])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                {
-                    Ok(s) if s.success() => {
-                        info!(
-                            "Detached virtual display slot {} via {}",
-                            vdd_slot,
-                            vdd_ctl.display()
-                        );
-                    }
-                    Ok(s) => {
-                        first_err.get_or_insert_with(|| {
-                            anyhow::anyhow!(
-                                "{} leave {} exited with {}",
-                                vdd_ctl.display(),
-                                vdd_slot,
-                                s
-                            )
-                        });
-                    }
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| e.into());
+                let slot0_marker = vdd_ctl.parent().map(|d| d.join("slot0.active"));
+                let slot1_marker = vdd_ctl
+                    .parent()
+                    .map(|d| d.join(config::VDD_SLOT1_ACTIVE_MARKER));
+                let has_slot_markers = slot0_marker.as_ref().is_some_and(|p| p.exists())
+                    || slot1_marker.as_ref().is_some_and(|p| p.exists());
+
+                if any_pnp_active || has_slot_markers {
+                    // Prefer `detach-all` so both slot 0 (iPad) and slot 1 (Mac) release before PnP disable.
+                    let detached = match hidden_cmd(&vdd_ctl)
+                        .args(["detach-all"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                    {
+                        Ok(s) if s.success() => true,
+                        _ => false,
+                    };
+
+                    if !detached {
+                        match hidden_cmd(&vdd_ctl)
+                            .args(["leave", &vdd_slot])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                        {
+                            Ok(s) if s.success() => {
+                                info!(
+                                    "Detached virtual display slot {} via {}",
+                                    vdd_slot,
+                                    vdd_ctl.display()
+                                );
+                            }
+                            Ok(s) => {
+                                first_err.get_or_insert_with(|| {
+                                    anyhow::anyhow!(
+                                        "{} leave {} exited with {}",
+                                        vdd_ctl.display(),
+                                        vdd_slot,
+                                        s
+                                    )
+                                });
+                            }
+                            Err(e) => {
+                                first_err.get_or_insert_with(|| e.into());
+                            }
+                        }
+                    } else {
+                        info!("Detached all virtual display slots via {}", vdd_ctl.display());
                     }
                 }
 
-                if let Some(dir) = vdd_ctl.parent() {
-                    let slot_marker = dir.join(config::VDD_SLOT1_ACTIVE_MARKER);
-                    if slot_marker.exists() {
-                        if let Err(e) = std::fs::remove_file(&slot_marker) {
-                            warn!("Could not remove {}: {}", slot_marker.display(), e);
+                for marker in [slot0_marker, slot1_marker].into_iter().flatten() {
+                    if marker.exists() {
+                        if let Err(e) = std::fs::remove_file(&marker) {
+                            warn!("Could not remove {}: {}", marker.display(), e);
+                        }
+                    }
+                }
+            }
+
+            // Disable active managed standalone VDD PnP adapters so idle virtual monitors disappear
+            // from Windows display topology and cannot mirror or evict real external monitors.
+            for dev in &managed_devices {
+                if dev.status.eq_ignore_ascii_case("OK") {
+                    match set_pnp_device_enabled(&dev.instance_id, false) {
+                        Ok(()) => {
+                            info!(
+                                "Disabled virtual display PnP adapter: {} ({})",
+                                dev.instance_id, dev.friendly_name
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Could not disable virtual display PnP adapter {}: {}",
+                                dev.instance_id, e
+                            );
+                            first_err.get_or_insert(e);
                         }
                     }
                 }
@@ -568,7 +618,9 @@ impl WinDisplayManager {
             if let Some(err) = first_err {
                 return Err(err);
             }
-            info!("Disabled virtual display slot {} on Windows", vdd_slot);
+            if any_pnp_active {
+                info!("Disabled virtual display adapter and slot {} on Windows", vdd_slot);
+            }
             Ok(())
         }
         #[cfg(not(target_os = "windows"))]
@@ -584,7 +636,9 @@ impl WinDisplayManager {
         {
             if let Some(vdd_ctl) = find_vdd_ctl() {
                 if let Some(dir) = vdd_ctl.parent() {
-                    if dir.join(config::VDD_SLOT1_ACTIVE_MARKER).exists() {
+                    if dir.join(config::VDD_SLOT1_ACTIVE_MARKER).exists()
+                        || dir.join("slot0.active").exists()
+                    {
                         return true;
                     }
                 }
@@ -593,6 +647,10 @@ impl WinDisplayManager {
                 .join(config::WIN_VDD_ACTIVE_MARKER)
                 .exists()
             {
+                return true;
+            }
+            let managed = select_managed_vdd_devices(&discover_vdd_pnp_devices());
+            if managed.iter().any(|d| d.status.eq_ignore_ascii_case("OK")) {
                 return true;
             }
         }
@@ -808,7 +866,7 @@ fn ensure_sunshine_running(prefs: &system_info::AppPathPreferences) -> Result<()
         config::SUNSHINE_SECONDARY_TASK_NAME,
     );
 
-    let svc_started = hidden_cmd(&sc_exe)
+    let mut svc_started = hidden_cmd(&sc_exe)
         .args(["start", &service_name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -827,6 +885,13 @@ fn ensure_sunshine_running(prefs: &system_info::AppPathPreferences) -> Result<()
             anyhow::bail!("Scheduled task {} exited with {}", secondary_task, status);
         }
         return Ok(());
+    }
+
+    if !svc_started && !is_sunshine_service_active(&service_name) && !is_sunshine_process_running() {
+        let safe_svc = service_name.replace('"', "");
+        if run_elevated_command(&sc_exe, &format!("start \"{}\"", safe_svc), 8_000).is_ok() {
+            svc_started = true;
+        }
     }
 
     if svc_started || is_sunshine_service_active(&service_name) || is_sunshine_process_running() {
@@ -856,6 +921,182 @@ fn ensure_sunshine_running(prefs: &system_info::AppPathPreferences) -> Result<()
         service_name,
         SUNSHINE_WINDOWS_IMAGE_NAME
     )
+}
+
+/// Filters discovered virtual display adapters down to those owned/managed by Integrator,
+/// avoiding disabling background third-party Parsec adapters when a standalone VDD is present.
+#[cfg(any(target_os = "windows", test))]
+fn select_managed_vdd_devices(devices: &[VddPnpDevice]) -> Vec<VddPnpDevice> {
+    let non_parsec: Vec<VddPnpDevice> = devices
+        .iter()
+        .filter(|d| !d.friendly_name.to_ascii_lowercase().contains("parsec"))
+        .cloned()
+        .collect();
+    if !non_parsec.is_empty() {
+        non_parsec
+    } else {
+        devices.to_vec()
+    }
+}
+
+/// Validates `pnputil.exe` execution results (checking output text because `pnputil.exe`
+/// can return exit code `0` even when reporting `Access is denied` or `Failed to ...`).
+#[cfg(any(target_os = "windows", test))]
+fn pnputil_output_succeeded(exit_success: bool, stdout: &str, stderr: &str) -> bool {
+    if !exit_success {
+        return false;
+    }
+    let combined = format!("{}\n{}", stdout, stderr).to_ascii_lowercase();
+    !combined.contains("access is denied")
+        && !combined.contains("failed to ")
+        && !combined.contains("administrator")
+}
+
+/// Checks whether a local TCP port on `127.0.0.1` is currently accepting connections.
+#[cfg(target_os = "windows")]
+fn is_local_port_listening(port: u16) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(40)).is_ok()
+}
+
+/// Win32 `SHELLEXECUTEINFOW` structure (`112` bytes on x64) for `ShellExecuteExW` UAC fallback.
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+struct ShellExecuteInfoW {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: *mut std::ffi::c_void,
+    lp_verb: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show: i32,
+    h_inst_app: *mut std::ffi::c_void,
+    lp_id_list: *mut std::ffi::c_void,
+    lp_class: *const u16,
+    hkey_class: *mut std::ffi::c_void,
+    dw_hot_key: u32,
+    h_icon_or_monitor: *mut std::ffi::c_void,
+    h_process: *mut std::ffi::c_void,
+}
+
+/// Converts a Rust string to a NUL-terminated UTF-16 buffer for Win32 `W` APIs.
+#[cfg(target_os = "windows")]
+fn to_wide_z(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// Runs a privileged Windows executable hidden via `ShellExecuteExW` (`"runas"`) and waits for completion.
+#[cfg(target_os = "windows")]
+fn run_elevated_command(program: &std::path::Path, params: &str, timeout_ms: u32) -> Result<()> {
+    use std::ffi::c_void;
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
+    const SW_HIDE: i32 = 0;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let verb_w = to_wide_z("runas");
+    let file_w = to_wide_z(&program.to_string_lossy());
+    let params_w = to_wide_z(params);
+
+    let mut sei: ShellExecuteInfoW = unsafe { std::mem::zeroed() };
+    sei.cb_size = std::mem::size_of::<ShellExecuteInfoW>() as u32;
+    sei.f_mask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.lp_verb = verb_w.as_ptr();
+    sei.lp_file = file_w.as_ptr();
+    sei.lp_parameters = params_w.as_ptr();
+    sei.n_show = SW_HIDE;
+
+    if unsafe { ShellExecuteExW(&mut sei) } == 0 {
+        anyhow::bail!(
+            "Elevated execution of {} {} failed (Administrator privileges required)",
+            program.display(),
+            params
+        );
+    }
+
+    let mut exit_code: u32 = 1;
+    if !sei.h_process.is_null() {
+        unsafe {
+            WaitForSingleObject(sei.h_process, timeout_ms);
+            GetExitCodeProcess(sei.h_process, &mut exit_code);
+            CloseHandle(sei.h_process);
+        }
+    }
+    if exit_code != 0 {
+        anyhow::bail!(
+            "Elevated {} {} exited with code {}",
+            program.display(),
+            params,
+            exit_code
+        );
+    }
+    Ok(())
+}
+
+/// Enables or disables a Windows PnP display adapter using `pnputil.exe`, falling back to
+/// [`run_elevated_command`] when `Integrator.exe` runs unelevated (`asInvoker`).
+#[cfg(target_os = "windows")]
+fn set_pnp_device_enabled(instance_id: &str, enable: bool) -> Result<()> {
+    let pnputil = system_info::system32_exe("pnputil.exe");
+    let verb_flag = if enable { "/enable-device" } else { "/disable-device" };
+
+    if let Ok(out) = hidden_cmd(&pnputil)
+        .args([verb_flag, instance_id])
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if pnputil_output_succeeded(out.status.success(), &stdout, &stderr) {
+            return Ok(());
+        }
+    }
+
+    let safe_id = instance_id.replace('"', "");
+    run_elevated_command(&pnputil, &format!("{} \"{}\"", verb_flag, safe_id), 10_000)?;
+
+    if wait_for_pnp_device_status(instance_id, enable, Duration::from_millis(2000)) {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "Virtual display adapter {} did not reach expected PnP state (enable={})",
+            instance_id,
+            enable
+        )
+    }
+}
+
+/// Polls `Get-PnpDevice` briefly until the adapter reflects `expect_ok`.
+#[cfg(target_os = "windows")]
+fn wait_for_pnp_device_status(instance_id: &str, expect_ok: bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let devs = discover_vdd_pnp_devices();
+        if let Some(dev) = devs
+            .iter()
+            .find(|d| d.instance_id.eq_ignore_ascii_case(instance_id))
+        {
+            let is_ok = dev.status.eq_ignore_ascii_case("OK");
+            if is_ok == expect_ok {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
 }
 
 /// Enumerates display adapters using PowerShell `Get-PnpDevice -Class Display` and parses virtual adapters.
@@ -1349,7 +1590,7 @@ fn select_moonlight_host_slot<'a>(
 }
 
 /// Escapes a string for safe inclusion inside PowerShell single-quoted string literals.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn ps_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -1829,6 +2070,40 @@ ROOT\\BASICDISPLAY\\0000|Microsoft Basic Display Adapter|Microsoft Basic Display
         assert_eq!(devs[0].status, "Disabled");
         assert_eq!(devs[1].instance_id, r"SWD\DRIVERENUM\MttVDD&0000");
         assert_eq!(ps_single_quote("ROOT\\DISPLAY'02"), "'ROOT\\DISPLAY''02'");
+    }
+
+    #[test]
+    fn test_managed_vdd_selection_prefers_non_parsec_and_pnputil_output_check() {
+        let mixed = vec![
+            VddPnpDevice {
+                instance_id: r"ROOT\DISPLAY\0000".into(),
+                friendly_name: "Parsec Virtual Display Adapter".into(),
+                status: "OK".into(),
+            },
+            VddPnpDevice {
+                instance_id: r"ROOT\DISPLAY\0001".into(),
+                friendly_name: "Virtual Display Driver".into(),
+                status: "OK".into(),
+            },
+        ];
+        let managed = select_managed_vdd_devices(&mixed);
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].instance_id, r"ROOT\DISPLAY\0001");
+
+        let only_parsec = vec![mixed[0].clone()];
+        assert_eq!(select_managed_vdd_devices(&only_parsec).len(), 1);
+
+        assert!(!pnputil_output_succeeded(
+            true,
+            "Failed to disable device: ROOT\\DISPLAY\\0001\r\nAccess is denied.",
+            ""
+        ));
+        assert!(pnputil_output_succeeded(
+            true,
+            "Disabling device: ROOT\\DISPLAY\\0001\r\nDevice disabled successfully.",
+            ""
+        ));
+        assert_eq!(std::mem::size_of::<ShellExecuteInfoW>(), 112);
     }
 
     #[test]

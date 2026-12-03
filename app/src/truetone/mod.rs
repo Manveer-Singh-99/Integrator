@@ -834,36 +834,110 @@ struct DdkGammaRamp {
     blue: [u16; 256],
 }
 
-/// Acquires the primary screen device context (`GetDC(NULL)`), programs the 256-entry RGB gamma ramp
-/// via Win32 `SetDeviceGammaRamp`, and unconditionally releases the DC (`ReleaseDC`).
+/// Win32 `DISPLAY_DEVICEW` state flag indicating the display adapter is part of the desktop.
+#[cfg(any(target_os = "windows", test))]
+const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
+
+/// Win32 `DISPLAY_DEVICEW` state flag indicating a pseudo mirroring driver rather than a real monitor.
+#[cfg(any(target_os = "windows", test))]
+const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
+
+/// Win32 `DISPLAY_DEVICEW` structure used to enumerate individual attached monitors on Windows.
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+struct DisplayDeviceW {
+    cb: u32,
+    device_name: [u16; 32],
+    device_string: [u16; 128],
+    state_flags: u32,
+    device_id: [u16; 128],
+    device_key: [u16; 128],
+}
+
+/// Enumerates all active non-mirroring Windows displays (`EnumDisplayDevicesW`) and programs the
+/// 256-entry RGB gamma ramp on each display via `CreateDCW("DISPLAY", ...)`, avoiding the
+/// multi-monitor failure mode of `GetDC(NULL)` (`SetDeviceGammaRamp` failing on hybrid GPUs).
 #[cfg(target_os = "windows")]
 fn apply_windows_gamma_ramp(ramp: &DdkGammaRamp) -> Result<()> {
     use std::ffi::c_void;
 
     #[link(name = "gdi32")]
     extern "system" {
+        fn CreateDCW(
+            pwsz_driver: *const u16,
+            pwsz_device: *const u16,
+            pwsz_port: *const u16,
+            pdm: *const c_void,
+        ) -> *mut c_void;
+        fn DeleteDC(h_dc: *mut c_void) -> i32;
         fn SetDeviceGammaRamp(h_dc: *mut c_void, lp_ramp: *const c_void) -> i32;
     }
     #[link(name = "user32")]
     extern "system" {
+        fn EnumDisplayDevicesW(
+            lp_device: *const u16,
+            i_dev_num: u32,
+            lp_display_device: *mut DisplayDeviceW,
+            dw_flags: u32,
+        ) -> i32;
         fn GetDC(h_wnd: *mut c_void) -> *mut c_void;
         fn ReleaseDC(h_wnd: *mut c_void, h_dc: *mut c_void) -> i32;
     }
 
-    // SAFETY: `GetDC(NULL)` obtains the screen device context; `ramp` is a valid `#[repr(C)]`
-    // struct of three 256-element `u16` arrays, and `ReleaseDC(NULL, hdc)` always executes before return.
+    const DRIVER_NAME: [u16; 8] = [b'D' as u16, b'I' as u16, b'S' as u16, b'P' as u16, b'L' as u16, b'A' as u16, b'Y' as u16, 0];
+
+    let mut attempted = 0usize;
+    let mut applied = 0usize;
+
+    // SAFETY: `dd` is zero-initialized with `cb` set to the exact Win32 struct size (840 bytes);
+    // every `CreateDCW` handle is released via `DeleteDC`, and `ramp` is valid for the call.
     unsafe {
-        let hdc = GetDC(std::ptr::null_mut());
-        if hdc.is_null() {
-            anyhow::bail!("Failed to acquire screen device context via GetDC(NULL)");
+        for idx in 0..64u32 {
+            let mut dd: DisplayDeviceW = std::mem::zeroed();
+            dd.cb = std::mem::size_of::<DisplayDeviceW>() as u32;
+            if EnumDisplayDevicesW(std::ptr::null(), idx, &mut dd, 0) == 0 {
+                break;
+            }
+            if (dd.state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0
+                || (dd.state_flags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0
+            {
+                continue;
+            }
+            attempted += 1;
+            let hdc = CreateDCW(
+                DRIVER_NAME.as_ptr(),
+                dd.device_name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if hdc.is_null() {
+                continue;
+            }
+            let res = SetDeviceGammaRamp(hdc, ramp as *const _ as *const c_void);
+            DeleteDC(hdc);
+            if res != 0 {
+                applied += 1;
+            }
         }
-        let res = SetDeviceGammaRamp(hdc, ramp as *const _ as *const c_void);
-        ReleaseDC(std::ptr::null_mut(), hdc);
-        if res == 0 {
-            anyhow::bail!("SetDeviceGammaRamp failed on Windows host display");
+
+        if applied > 0 {
+            return Ok(());
+        }
+
+        if attempted == 0 {
+            let hdc = GetDC(std::ptr::null_mut());
+            if hdc.is_null() {
+                anyhow::bail!("Failed to acquire screen device context via GetDC(NULL)");
+            }
+            let res = SetDeviceGammaRamp(hdc, ramp as *const _ as *const c_void);
+            ReleaseDC(std::ptr::null_mut(), hdc);
+            if res != 0 {
+                return Ok(());
+            }
         }
     }
-    Ok(())
+
+    anyhow::bail!("SetDeviceGammaRamp failed on Windows host display")
 }
 
 /// Programs a linear 256-entry Win32 gamma ramp scaled by `(kr, kg, kb)`.
@@ -1172,5 +1246,12 @@ mod tests {
         // Single-frame 2s spike to 2500K should be damped by EMA + partial adaptation rather than snapping.
         let (_lux1, cct1) = f.ingest(150.0, 2500.0, t0 + Duration::from_secs(2));
         assert!(cct1 > 5800 && cct1 < 6500, "expected gentle Apple-like transition, got {}", cct1);
+    }
+
+    #[test]
+    fn windows_display_device_w_layout_matches_win32_abi() {
+        assert_eq!(std::mem::size_of::<DisplayDeviceW>(), 840);
+        assert_eq!(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, 0x1);
+        assert_eq!(DISPLAY_DEVICE_MIRRORING_DRIVER, 0x8);
     }
 }

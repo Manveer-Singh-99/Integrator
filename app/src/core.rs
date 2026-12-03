@@ -2627,7 +2627,7 @@ impl IntegratorCore {
                         }
                         "display" => {
                             let _ = tokio::time::timeout(
-                                Duration::from_millis(900),
+                                Duration::from_millis(3500),
                                 self.stop_active_display_streams(),
                             )
                             .await;
@@ -3874,6 +3874,10 @@ impl IntegratorCore {
                 dismiss_touchbar_in_app();
                 set_touchbar_tray_enabled_in_app(false);
             }
+        }
+        #[cfg(target_os = "windows")]
+        if crate::display::win_display::WinDisplayManager::is_vdd_active() {
+            let _ = crate::display::win_display::WinDisplayManager::disable_vdd_device();
         }
         crate::audio::AudioManager::shutdown_sync();
         self.camera.shutdown_sync();
