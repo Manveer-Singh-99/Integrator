@@ -2073,6 +2073,7 @@ impl IntegratorCore {
                 .map_err(|e| anyhow::anyhow!("Failed to start clipboard: {e}"))?;
 
             let display_ctrl = DisplayController::new(discovery.clone(), Arc::clone(&feature_manager));
+            display_ctrl.start_idle_vdd_guard();
             let display_server = DisplayServer::new(display_ctrl.clone(), Arc::clone(&feature_manager));
             display_server
                 .start()

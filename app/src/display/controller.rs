@@ -312,6 +312,55 @@ impl DisplayController {
         }
     }
 
+    /// Returns whether Integrator currently owns an active display-streaming session (host or client).
+    async fn has_owned_display_session(&self) -> bool {
+        *self.host_active.read().await
+            || *self.client_active.read().await
+            || self.active_mode.read().await.is_some()
+    }
+
+    /// Spawns a lightweight background guard on Windows that watches for virtual display adapters
+    /// coming back online while Integrator is idle (for example after Windows PnP re-scan or
+    /// manual adapter re-enable) and automatically detaches/disables them.
+    pub fn start_idle_vdd_guard(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            let ctrl = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    if ctrl.has_owned_display_session().await {
+                        continue;
+                    }
+                    if !WinDisplayManager::is_managed_vdd_started_fast() {
+                        continue;
+                    }
+                    // Debounce briefly so we do not race a display start transition.
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    if ctrl.has_owned_display_session().await {
+                        continue;
+                    }
+                    let _tx = ctrl.transition_lock.lock().await;
+                    if ctrl.has_owned_display_session().await {
+                        continue;
+                    }
+                    if WinDisplayManager::is_managed_vdd_started_fast() {
+                        warn!(
+                            "Detected active virtual display PnP adapter while Integrator is idle; auto-disabling to protect physical displays"
+                        );
+                        if let Err(e) =
+                            tokio::task::spawn_blocking(WinDisplayManager::disable_vdd_device).await
+                                .unwrap_or_else(|e| Err(anyhow::anyhow!("{}", e)))
+                        {
+                            warn!("Idle VDD auto-disable failed: {}", e);
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     /// Returns the currently configured display mode override `(width, height, fps, hdr)` if any.
     pub async fn get_preferred_mode(&self) -> Option<DisplayModeOverride> {
         *self.preferred_mode.read().await

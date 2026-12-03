@@ -90,6 +90,10 @@ use tracing::{debug, info, warn};
 /// Retained handle to the Integrator-owned Moonlight child process on Windows (SEC-1D-16).
 static OWNED_MOONLIGHT_PROCESS: Mutex<Option<Child>> = Mutex::new(None);
 
+/// Cached managed VDD PnP instance IDs discovered at startup/toggle for lock-free fast polling.
+#[cfg(target_os = "windows")]
+static MANAGED_VDD_INSTANCE_CACHE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// Retained handle to the Integrator-owned fallback Sunshine child process when spawned directly (not via SCM/Task).
 #[cfg(target_os = "windows")]
 #[allow(dead_code)]
@@ -351,9 +355,11 @@ impl WinDisplayManager {
             let prefs = system_info::load_path_preferences();
             let schtasks = system_info::system32_exe("schtasks.exe");
 
-            // 1. Discover virtual display PnP devices dynamically and enable managed adapters if needed
+            // 1. Discover virtual display PnP devices dynamically, clamp VDD XML to 1 monitor, and enable
+            ensure_single_monitor_vdd_config();
             let all_vdd_devices = discover_vdd_pnp_devices();
             let vdd_devices = select_managed_vdd_devices(&all_vdd_devices);
+            cache_managed_vdd_instances(&vdd_devices);
             if vdd_devices.is_empty() {
                 info!("No standalone virtual display PnP adapter found (Apollo/native Sunshine mode)");
             } else {
@@ -524,6 +530,7 @@ impl WinDisplayManager {
             }
 
             let managed_devices = select_managed_vdd_devices(&discover_vdd_pnp_devices());
+            cache_managed_vdd_instances(&managed_devices);
             let any_pnp_active = managed_devices
                 .iter()
                 .any(|d| d.status.eq_ignore_ascii_case("OK"));
@@ -655,6 +662,28 @@ impl WinDisplayManager {
             }
         }
         false
+    }
+
+    /// Fast, zero-subprocess Win32 `cfgmgr32.dll` check returning whether any managed virtual
+    /// display PnP adapter (`ROOT\DISPLAY\...`) is currently started (`DN_STARTED`).
+    pub fn is_managed_vdd_started_fast() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            let cached = MANAGED_VDD_INSTANCE_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if cached.is_empty() {
+                // Default MttVDD PnP IDs checked cleanly if cache hasn't been populated yet.
+                return is_pnp_devnode_started(r"ROOT\DISPLAY\0001")
+                    || is_pnp_devnode_started(r"ROOT\DISPLAY\0002");
+            }
+            return cached.iter().any(|id| is_pnp_devnode_started(id));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 
     /// Reads current GPU preferences for encode and decode dynamically from Sunshine config,
@@ -950,6 +979,97 @@ fn pnputil_output_succeeded(exit_success: bool, stdout: &str, stderr: &str) -> b
     !combined.contains("access is denied")
         && !combined.contains("failed to ")
         && !combined.contains("administrator")
+}
+
+/// Records managed VDD instance IDs for fast zero-subprocess `cfgmgr32.dll` status polling.
+#[cfg(target_os = "windows")]
+fn cache_managed_vdd_instances(devices: &[VddPnpDevice]) {
+    let mut guard = MANAGED_VDD_INSTANCE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !devices.is_empty() {
+        *guard = devices.iter().map(|d| d.instance_id.clone()).collect();
+    }
+}
+
+/// Queries `cfgmgr32.dll` (`CM_Locate_DevNodeW` + `CM_Get_DevNode_Status`) to determine whether a
+/// PnP device instance is actively started (`DN_STARTED = 0x08`) without spawning PowerShell.
+#[cfg(target_os = "windows")]
+fn is_pnp_devnode_started(instance_id: &str) -> bool {
+    const CR_SUCCESS: u32 = 0;
+    const DN_STARTED: u32 = 0x0000_0008;
+
+    #[link(name = "cfgmgr32")]
+    extern "system" {
+        fn CM_Locate_DevNodeW(
+            pdn_dev_inst: *mut u32,
+            p_device_id: *const u16,
+            ul_flags: u32,
+        ) -> u32;
+        fn CM_Get_DevNode_Status(
+            pul_status: *mut u32,
+            pul_problem_number: *mut u32,
+            dn_dev_inst: u32,
+            ul_flags: u32,
+        ) -> u32;
+    }
+
+    let id_w = to_wide_z(instance_id);
+    let mut dev_inst: u32 = 0;
+    let mut status: u32 = 0;
+    let mut problem: u32 = 0;
+    // SAFETY: `id_w` is NUL-terminated UTF-16 and output pointers reference stack `u32` locals.
+    unsafe {
+        if CM_Locate_DevNodeW(&mut dev_inst, id_w.as_ptr(), 0) != CR_SUCCESS {
+            return false;
+        }
+        if CM_Get_DevNode_Status(&mut status, &mut problem, dev_inst, 0) != CR_SUCCESS {
+            return false;
+        }
+    }
+    (status & DN_STARTED) != 0
+}
+
+/// Rewrites MttVDD `<count>N</count>` XML (`N > 1`) down to `<count>1</count>` so enabling VDD
+/// exposes at most one virtual display instead of colliding two virtual monitors with external displays.
+#[cfg(any(target_os = "windows", test))]
+fn normalize_vdd_settings_single_monitor(xml: &str) -> Option<String> {
+    let start_tag = "<count>";
+    let end_tag = "</count>";
+    let start = xml.find(start_tag)?;
+    let val_start = start + start_tag.len();
+    let rel_end = xml[val_start..].find(end_tag)?;
+    let count_val: u32 = xml[val_start..val_start + rel_end].trim().parse().ok()?;
+    if count_val <= 1 {
+        return None;
+    }
+    let mut updated = String::with_capacity(xml.len());
+    updated.push_str(&xml[..val_start]);
+    updated.push('1');
+    updated.push_str(&xml[val_start + rel_end..]);
+    Some(updated)
+}
+
+/// Ensures `vdd_settings.xml` configures at most one virtual display monitor before enabling VDD.
+#[cfg(target_os = "windows")]
+fn ensure_single_monitor_vdd_config() {
+    let Some(vdd_ctl) = find_vdd_ctl() else {
+        return;
+    };
+    let Some(dir) = vdd_ctl.parent() else {
+        return;
+    };
+    let xml_path = dir.join("vdd_settings.xml");
+    let Ok(raw) = std::fs::read_to_string(&xml_path) else {
+        return;
+    };
+    if let Some(updated) = normalize_vdd_settings_single_monitor(&raw) {
+        if let Err(e) = system_info::atomic_write_private(&xml_path, updated.as_bytes()) {
+            warn!("Could not clamp {} to single monitor count: {}", xml_path.display(), e);
+        } else {
+            info!("Clamped {} virtual monitor count to 1", xml_path.display());
+        }
+    }
 }
 
 /// Checks whether a local TCP port on `127.0.0.1` is currently accepting connections.
@@ -2104,6 +2224,16 @@ ROOT\\BASICDISPLAY\\0000|Microsoft Basic Display Adapter|Microsoft Basic Display
             ""
         ));
         assert_eq!(std::mem::size_of::<ShellExecuteInfoW>(), 112);
+
+        let dual_xml = "<IddSampleDriverConfig><monitors><count>2</count></monitors></IddSampleDriverConfig>";
+        assert_eq!(
+            normalize_vdd_settings_single_monitor(dual_xml).as_deref(),
+            Some("<IddSampleDriverConfig><monitors><count>1</count></monitors></IddSampleDriverConfig>")
+        );
+        assert!(normalize_vdd_settings_single_monitor(
+            "<IddSampleDriverConfig><monitors><count>1</count></monitors></IddSampleDriverConfig>"
+        )
+        .is_none());
     }
 
     #[test]
